@@ -50,4 +50,14 @@ describe("evaluate", () => {
     expect(r.combined).toBeCloseTo(0.825);
     expect(r.winner).toBe("candidate");
   });
+
+  test("tie band when no-regression candidate is rejected by judge", async () => {
+    const current = outcome(sig({ rung: "no-regression", patchApplies: true, built: true, regressionOk: true }));
+    const candidate = outcome(sig({ rung: "no-regression", patchApplies: true, built: true, regressionOk: true })); // 0.75
+    const r = await evaluate({ prompt: "p", current, candidate, judge: judgeNo });
+    // combined = 0.7*0.75 + 0.3*0 = 0.525 -> tie
+    expect(r.combined).toBeCloseTo(0.525);
+    expect(r.winner).toBe("tie");
+    expect(r.objectiveRegression).toBe(false);
+  });
 });
