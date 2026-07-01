@@ -1,0 +1,8 @@
+{
+  "name": "box-gateway-root",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": {
+    "test": "npm run test -w @upstash/box-gateway"
+  }
+}
