@@ -46,3 +46,19 @@ describe("objectiveRegressed", () => {
     expect(objectiveRegressed(current, candidate)).toBe(true);
   });
 });
+
+import { signalsFromChecks } from "../src/objective-runner";
+
+describe("signalsFromChecks", () => {
+  test("derives the rung and preserves the raw booleans", () => {
+    const s = signalsFromChecks({ patchApplies: true, built: true, regressionOk: false, diffLines: 12 });
+    expect(s.rung).toBe("builds");
+    expect(s.built).toBe(true);
+    expect(s.regressionOk).toBe(false);
+    expect(s.diffLines).toBe(12);
+  });
+  test("promotes to target-pass when the target test passes", () => {
+    const s = signalsFromChecks({ patchApplies: true, built: true, regressionOk: true, targetPass: true });
+    expect(s.rung).toBe("target-pass");
+  });
+});
