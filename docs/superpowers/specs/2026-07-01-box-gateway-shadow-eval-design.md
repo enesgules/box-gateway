@@ -9,7 +9,7 @@
 Model and agent-harness churn is constant, but teams don't switch because there's no
 safe way to know whether a new model/agent makes their app *better* or quietly *worse*.
 
-`box-gateway` is a thin wrapper around Upstash Box's agent SDK. It runs your **incumbent**
+`box-gateway` is a thin wrapper around Upstash Box's agent SDK. It runs your **current**
 agent in production untouched, **shadows** the identical task to a **candidate**
 harness/model in an isolated Box forked from the same snapshot, scores both with a
 **hybrid eval**, and surfaces quality / cost / speed side-by-side with a "safe to switch?"
@@ -32,7 +32,7 @@ files, running commands) without touching prod resources.
 | Build scope | **Demo / POC** |
 | Stack | **TypeScript everywhere** — SDK (TS), UI (Next.js/React), state (Upstash Redis) |
 | Concrete objective signal | Coding task + `npm test` / `npm run build` pass/fail + git diff size |
-| Incumbent & candidates | Selected in the **UI**: incumbent = what you run today (e.g. Claude Code); candidates = one or more harnesses/models you want to try (e.g. Codex, OpenCode) |
+| Current & candidates | Selected in the **UI**: current = what you run today (e.g. Claude Code); candidates = one or more harnesses/models you want to try (e.g. Codex, OpenCode) |
 | Candidate fan-out | **Multiple candidates run in parallel** per task — each in its own Box forked from the same snapshot (leans on Box's parallel-testing strength) |
 
 ## 3. Data Flow (one task)
@@ -41,8 +41,8 @@ files, running commands) without touching prod resources.
 customer calls gateway.run({ prompt })
   │
   ├─ 1. snapshot start state         → box.snapshot()        (the fork point)
-  ├─ 2. run INCUMBENT agent          → box.agent.run()
-  ├─ 3. objective checks (incumbent) → box.shell: test/build + git diff
+  ├─ 2. run CURRENT agent          → box.agent.run()
+  ├─ 3. objective checks (current) → box.shell: test/build + git diff
   ├─ 4. return prod result to caller  ◄── caller unblocked here; prod path unaffected
   │
   └─ (background, non-blocking — fan out over ALL selected candidates in parallel)
@@ -50,8 +50,8 @@ customer calls gateway.run({ prompt })
          5. Box.fromSnapshot(start)     → identical starting disk
          6. run candidate C agent       → box.agent.run() (C's harness/model)
          7. objective checks (candidate C)
-         8. Evaluator: objective + LLM-judge (C vs incumbent) → score, winner, rationale
-       9. persist one TaskRecord (incumbent + all candidate results) to Upstash Redis
+         8. Evaluator: objective + LLM-judge (C vs current) → score, winner, rationale
+       9. persist one TaskRecord (current + all candidate results) to Upstash Redis
 ```
 
 UI reads records → per-candidate aggregate win-rate, cost Δ, speed Δ, safe-to-switch banner.
@@ -64,7 +64,7 @@ in-process background promise kicked off before `run()` returns the prod result.
 Each unit has one purpose, a defined interface, and is understandable/testable in isolation.
 
 ### 4.1 `Gateway` (SDK entry point — `@upstash/box-gateway`)
-- Wraps Box. `run({ prompt, options })` executes the **incumbent** agent, returns its result
+- Wraps Box. `run({ prompt, options })` executes the **current** agent, returns its result
   immediately, and fires shadows for **every selected candidate** in the background.
 - Reads the **active** harness/model and the **candidate list** from the routing config
   (`Store`) so that flipping the active config makes subsequent `run()` calls use the chosen
@@ -81,13 +81,13 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
 - Depends on: Box SDK, objective-check helper.
 
 ### 4.3 `Evaluator`
-- Input: two `RunOutcome`s (incumbent, candidate). Output: `EvalResult`.
+- Input: two `RunOutcome`s (current, candidate). Output: `EvalResult`.
 - **Objective score**: derived from `testsPassed` / `built` / `diffLines` (via `box.shell` +
   git, captured during each run).
-- **Judge score**: LLM-judge compares candidate vs incumbent `result` against a **fixed
+- **Judge score**: LLM-judge compares candidate vs current `result` against a **fixed
   per-task-type rubric** (POC) and returns a preference + rationale.
 - **Fusion**: `combined = w_obj * objectiveScore + w_judge * judgeScore`.
-- **Hard guardrail**: if any objective signal regresses (e.g. incumbent tests passed but
+- **Hard guardrail**: if any objective signal regresses (e.g. current tests passed but
   candidate tests fail, or candidate didn't build), `winner` cannot be `candidate` and the
   task cannot contribute to a "safe to switch" verdict, regardless of judge score.
 - Pure/deterministic given fixtures (judge call is injectable) → **unit-testable without a
@@ -100,14 +100,14 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
 - Small typed wrapper over `@upstash/redis`.
 
 ### 4.5 UI (Next.js dashboard)
-- **Setup / selection**: pick the **incumbent** (what you run today) and **add one or more
+- **Setup / selection**: pick the **current** (what you run today) and **add one or more
   candidates** (harness + model) to shadow. Writes the candidate list to routing config.
-- **Comparison list**: per-task, incumbent vs **each candidate** (result summary, cost,
+- **Comparison list**: per-task, current vs **each candidate** (result summary, cost,
   latency, objective signals, judge rationale, winner) — an N-way row.
 - **Aggregate panel**: per-candidate win-rate, mean cost Δ, mean speed Δ over N tasks;
   candidates ranked so the strongest is obvious.
 - **Safe-to-switch banner**: per-candidate verdict (see §6).
-- **Switch button**: promotes a chosen candidate to incumbent — writes routing config
+- **Switch button**: promotes a chosen candidate to current — writes routing config
   (`active := <that candidate>`) via an API route → `Store`. The promoted candidate is
   removed from the candidate list; the rest stay under evaluation.
 
@@ -134,26 +134,26 @@ type EvalResult = {
   objectiveScore: number;   // 0..1
   judgeScore: number;       // 0..1 (candidate preference)
   combined: number;         // 0..1
-  winner: "incumbent" | "candidate" | "tie";
+  winner: "current" | "candidate" | "tie";
   rationale: string;        // judge explanation
   objectiveRegression: boolean; // guardrail flag
 };
 
 type CandidateResult = {
   outcome: RunOutcome;
-  eval: EvalResult;   // this candidate scored against the incumbent
+  eval: EvalResult;   // this candidate scored against the current agent
 };
 
 type TaskRecord = {
   id: string;
   prompt: string;
   ts: number;
-  incumbent: RunOutcome;
+  current: RunOutcome;
   candidates: CandidateResult[];   // one entry per selected candidate
 };
 
 type RoutingConfig = {
-  active: AgentConfig;         // the incumbent used in prod
+  active: AgentConfig;         // the current agent used in prod
   candidates: AgentConfig[];   // all candidates currently being shadowed
 };
 ```
@@ -162,7 +162,7 @@ type RoutingConfig = {
 
 Computed **per candidate** over the last N task records (N configurable, small default for
 the demo). For a given candidate:
-- win-rate vs incumbent ≥ `winRateThreshold`, **and**
+- win-rate vs current ≥ `winRateThreshold`, **and**
 - **zero objective regressions**, **and**
 - cost Δ and speed Δ within acceptable bounds (candidate not drastically slower/costlier).
 
