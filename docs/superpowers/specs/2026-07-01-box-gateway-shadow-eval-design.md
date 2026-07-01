@@ -32,7 +32,8 @@ files, running commands) without touching prod resources.
 | Build scope | **Demo / POC** |
 | Stack | **TypeScript everywhere** — SDK (TS), UI (Next.js/React), state (Upstash Redis) |
 | Concrete objective signal | Coding task + `npm test` / `npm run build` pass/fail + git diff size |
-| Demo matchup | Incumbent: **Claude Code** · Candidate: **Codex** |
+| Incumbent & candidates | Selected in the **UI**: incumbent = what you run today (e.g. Claude Code); candidates = one or more harnesses/models you want to try (e.g. Codex, OpenCode) |
+| Candidate fan-out | **Multiple candidates run in parallel** per task — each in its own Box forked from the same snapshot (leans on Box's parallel-testing strength) |
 
 ## 3. Data Flow (one task)
 
@@ -44,15 +45,16 @@ customer calls gateway.run({ prompt })
   ├─ 3. objective checks (incumbent) → box.shell: test/build + git diff
   ├─ 4. return prod result to caller  ◄── caller unblocked here; prod path unaffected
   │
-  └─ (background, non-blocking)
-       5. Box.fromSnapshot(start)     → identical starting disk
-       6. run CANDIDATE agent         → box.agent.run() (other harness/model)
-       7. objective checks (candidate)
-       8. Evaluator: objective + LLM-judge → combined score, winner, rationale
-       9. persist TaskRecord to Upstash Redis
+  └─ (background, non-blocking — fan out over ALL selected candidates in parallel)
+       for each candidate C:
+         5. Box.fromSnapshot(start)     → identical starting disk
+         6. run candidate C agent       → box.agent.run() (C's harness/model)
+         7. objective checks (candidate C)
+         8. Evaluator: objective + LLM-judge (C vs incumbent) → score, winner, rationale
+       9. persist one TaskRecord (incumbent + all candidate results) to Upstash Redis
 ```
 
-UI reads records → aggregate win-rate, cost Δ, speed Δ, safe-to-switch banner.
+UI reads records → per-candidate aggregate win-rate, cost Δ, speed Δ, safe-to-switch banner.
 
 The caller is **never blocked** on the shadow path. In the POC the shadow runs as an
 in-process background promise kicked off before `run()` returns the prod result.
@@ -63,16 +65,18 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
 
 ### 4.1 `Gateway` (SDK entry point — `@upstash/box-gateway`)
 - Wraps Box. `run({ prompt, options })` executes the **incumbent** agent, returns its result
-  immediately, and fires the shadow in the background.
-- Reads the **active** harness/model from the routing config (`Store`) so that flipping the
-  active config makes subsequent `run()` calls use the (former) candidate as prod — **no code
-  change at the call site**.
+  immediately, and fires shadows for **every selected candidate** in the background.
+- Reads the **active** harness/model and the **candidate list** from the routing config
+  (`Store`) so that flipping the active config makes subsequent `run()` calls use the chosen
+  (former) candidate as prod — **no code change at the call site**.
 - Depends on: `ShadowRunner`, `Store`, Box SDK.
 
 ### 4.2 `ShadowRunner`
-- Given the start snapshot id + prompt + candidate config: `Box.fromSnapshot(startId)` →
-  `box.agent.run()` with the candidate harness/model → captures `result`, `cost.totalUsd`,
+- Given the start snapshot id + prompt + **one** candidate config: `Box.fromSnapshot(startId)`
+  → `box.agent.run()` with that harness/model → captures `result`, `cost.totalUsd`,
   wall-clock `latencyMs`, and runs objective checks in that Box.
+- The Gateway invokes it **once per candidate, concurrently** (`Promise.all` over the
+  candidate list); each run is fully isolated in its own forked Box.
 - Pure I/O against Box; no scoring logic.
 - Depends on: Box SDK, objective-check helper.
 
@@ -90,21 +94,27 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
   live Box**.
 
 ### 4.4 `Store` (Upstash Redis)
-- Persists `TaskRecord`s and the routing config `{ active, candidate }`.
-- Provides aggregate reads for the UI (list records, compute win-rate / cost Δ / speed Δ).
+- Persists `TaskRecord`s and the routing config `{ active, candidates }`.
+- Provides aggregate reads for the UI (list records, compute per-candidate win-rate /
+  cost Δ / speed Δ).
 - Small typed wrapper over `@upstash/redis`.
 
 ### 4.5 UI (Next.js dashboard)
-- **Comparison list**: per-task incumbent vs candidate (result summary, cost, latency,
-  objective signals, judge rationale, winner).
-- **Aggregate panel**: candidate win-rate, mean cost Δ, mean speed Δ over N tasks.
-- **Safe-to-switch banner**: verdict computed from thresholds (see §6).
-- **Switch button**: writes routing config (`active := candidate`) via an API route → `Store`.
+- **Setup / selection**: pick the **incumbent** (what you run today) and **add one or more
+  candidates** (harness + model) to shadow. Writes the candidate list to routing config.
+- **Comparison list**: per-task, incumbent vs **each candidate** (result summary, cost,
+  latency, objective signals, judge rationale, winner) — an N-way row.
+- **Aggregate panel**: per-candidate win-rate, mean cost Δ, mean speed Δ over N tasks;
+  candidates ranked so the strongest is obvious.
+- **Safe-to-switch banner**: per-candidate verdict (see §6).
+- **Switch button**: promotes a chosen candidate to incumbent — writes routing config
+  (`active := <that candidate>`) via an API route → `Store`. The promoted candidate is
+  removed from the candidate list; the rest stay under evaluation.
 
 ## 5. Key Data Shapes
 
 ```ts
-type AgentConfig = { harness: "claude-code" | "codex"; model: string };
+type AgentConfig = { harness: "claude-code" | "codex" | "opencode"; model: string };
 
 type ObjectiveSignals = {
   testsPassed?: boolean;
@@ -129,30 +139,37 @@ type EvalResult = {
   objectiveRegression: boolean; // guardrail flag
 };
 
+type CandidateResult = {
+  outcome: RunOutcome;
+  eval: EvalResult;   // this candidate scored against the incumbent
+};
+
 type TaskRecord = {
   id: string;
   prompt: string;
   ts: number;
   incumbent: RunOutcome;
-  candidate: RunOutcome;
-  eval: EvalResult;
+  candidates: CandidateResult[];   // one entry per selected candidate
 };
 
 type RoutingConfig = {
-  active: AgentConfig;
-  candidate: AgentConfig;
+  active: AgentConfig;         // the incumbent used in prod
+  candidates: AgentConfig[];   // all candidates currently being shadowed
 };
 ```
 
 ## 6. Safe-to-Switch Verdict
 
-Over the last N task records (N configurable, small default for the demo):
-- candidate win-rate ≥ `winRateThreshold`, **and**
+Computed **per candidate** over the last N task records (N configurable, small default for
+the demo). For a given candidate:
+- win-rate vs incumbent ≥ `winRateThreshold`, **and**
 - **zero objective regressions**, **and**
 - cost Δ and speed Δ within acceptable bounds (candidate not drastically slower/costlier).
 
-If all hold → banner shows **"Safe to switch"**. Otherwise shows what's blocking (e.g.
-"2 objective regressions", "win-rate 40% < 60%"). Thresholds are simple constants in the POC.
+If all hold → that candidate's banner shows **"Safe to switch"**. Otherwise it shows what's
+blocking (e.g. "2 objective regressions", "win-rate 40% < 60%"). When multiple candidates are
+safe, they're ranked by combined score so the best promotion target is obvious. Thresholds
+are simple constants in the POC.
 
 ## 7. Objective Checks (POC concreteness)
 
@@ -166,7 +183,6 @@ These are the trustworthy floor; the judge only adds subjective quality on top o
 
 - **Multiple task types** — one coding task type only.
 - **Multi-tenant / auth** — single tenant.
-- **Multiple candidates** — one candidate at a time.
 - **RLM auto-generated rubrics from live traffic** — POC uses a fixed per-task-type rubric;
   auto-rubric generation is a v1 stretch.
 - **QStash-backed async + retries** — POC uses an in-process background promise.
@@ -186,5 +202,4 @@ These are the trustworthy floor; the judge only adds subjective quality on top o
 
 Wrapper is the primary integration; explicit-submit is the escape hatch for teams that won't
 change their call site. v1 adds: multi-tenant + auth, QStash for durable async shadowing,
-Slack notify, multiple candidates/task types, and RLM-driven rubric generation from live
-traffic.
+Slack notify, multiple task types, and RLM-driven rubric generation from live traffic.
