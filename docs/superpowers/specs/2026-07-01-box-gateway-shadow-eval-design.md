@@ -31,7 +31,7 @@ files, running commands) without touching prod resources.
 | Eval method | **Hybrid**: objective checks + LLM-judge, fused; objective regressions are a hard block |
 | Build scope | **Demo / POC** |
 | Stack | **TypeScript everywhere** — SDK (TS), UI (Next.js/React), state (Upstash Redis) |
-| Concrete objective signal | Coding task + `npm test` / `npm run build` pass/fail + git diff size |
+| Concrete objective signal | Coding task, scored on a cheapest-first ladder: patch-applies → builds → no-regression → target-pass (+ diff size) — see §7 |
 | Current & candidates | Selected in the **UI**: current = what you run today (e.g. Claude Code); candidates = one or more harnesses/models you want to try (e.g. Codex, OpenCode) |
 | Candidate fan-out | **Multiple candidates run in parallel** per task — each in its own Box forked from the same snapshot (leans on Box's parallel-testing strength) |
 
@@ -82,14 +82,19 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
 
 ### 4.3 `Evaluator`
 - Input: two `RunOutcome`s (current, candidate). Output: `EvalResult`.
-- **Objective score**: derived from `testsPassed` / `built` / `diffLines` (via `box.shell` +
-  git, captured during each run).
-- **Judge score**: LLM-judge compares candidate vs current `result` against a **fixed
-  per-task-type rubric** (POC) and returns a preference + rationale.
-- **Fusion**: `combined = w_obj * objectiveScore + w_judge * judgeScore`.
-- **Hard guardrail**: if any objective signal regresses (e.g. current tests passed but
-  candidate tests fail, or candidate didn't build), `winner` cannot be `candidate` and the
-  task cannot contribute to a "safe to switch" verdict, regardless of judge score.
+- **Objective score** comes from the ladder rung reached (§7): `patchApplies → builds →
+  regressionOk → targetPass`. Higher rung = higher score; where each candidate falls off is
+  recorded, which is far more diagnostic than one boolean.
+- **Judge score** is a **pairwise** call: "which result better satisfies the task — current
+  or candidate?" against a fixed per-task-type rubric, returning a binary preference +
+  rationale (reference-free, since we have no gold answer). Cheap POC bias guards worth doing:
+  **randomize which side is shown first**, tell the judge to **ignore length**, and use a
+  **judge model distinct from both agents**. (No calibration harness in the POC — see §11.)
+- **Objective dominates the judge.** When executable tests exist, they win; the judge only
+  adds subjective quality or breaks ties. `combined` weights objective above judge.
+- **Hard guardrail**: if the candidate regresses on an objective signal the current agent
+  passed (didn't build, or broke the pre-existing suite), `winner` cannot be `candidate` and
+  the task cannot count toward a "safe to switch" verdict — regardless of judge score.
 - Pure/deterministic given fixtures (judge call is injectable) → **unit-testable without a
   live Box**.
 
@@ -116,9 +121,13 @@ Each unit has one purpose, a defined interface, and is understandable/testable i
 ```ts
 type AgentConfig = { harness: "claude-code" | "codex" | "opencode"; model: string };
 
+// Cheapest-first ladder (SWE-bench-inspired). `rung` = how far the candidate got.
 type ObjectiveSignals = {
-  testsPassed?: boolean;
-  built?: boolean;
+  rung: "none" | "applies" | "builds" | "no-regression" | "target-pass";
+  patchApplies: boolean;   // produced a coherent diff
+  built: boolean;          // npm run build
+  regressionOk: boolean;   // pre-existing suite still green (the cheap, high-value guard)
+  targetPass?: boolean;    // task's target tests pass (only if the task ships one)
   diffLines?: number;
 };
 
@@ -171,13 +180,30 @@ blocking (e.g. "2 objective regressions", "win-rate 40% < 60%"). When multiple c
 safe, they're ranked by combined score so the best promotion target is obvious. Thresholds
 are simple constants in the POC.
 
-## 7. Objective Checks (POC concreteness)
+Coding agents are stochastic, so the verdict is a **rate over N tasks, never a single run** —
+require a small minimum N before showing any verdict. Deeper variance handling (repeat-run
+confidence intervals, flaky-grader detection) is out of scope for the POC; see §11.
 
-For the coding task type on a sample repo, inside each Box run:
-- `box.shell` runs a fixed command set: `npm test`, `npm run build` → capture pass/fail.
-- git diff line count (via Box's git module) → `diffLines`.
+## 7. Objective Checks — the ladder (POC concreteness)
 
-These are the trustworthy floor; the judge only adds subjective quality on top of them.
+For the coding task type on a sample repo, after each agent finishes, run a cheapest-first
+ladder inside its Box via `box.shell` and stop-noting where it falls off:
+
+1. **patchApplies** — the agent produced a coherent diff (git shows changes, no conflict markers)
+2. **builds** — `npm run build` succeeds
+3. **regressionOk** — the **pre-existing** test suite (`npm test`) is still green. This is the
+   cheap, high-value guard: it catches "fixed it by breaking something else." You already have
+   this suite for free.
+4. **targetPass** — if the task ships a target test, it now passes (red→green)
+
+Plus `diffLines` from git for a rough change-size signal.
+
+**Light anti-tamper (Box makes it easy, so do it):** agents sometimes "pass" by editing the
+tests. Before running the grader suite, **restore the test files from the start snapshot** so
+the candidate can't have altered them. Network is left at Box defaults for the POC — noted as
+a tightening point, not built.
+
+These rungs are the trustworthy floor; the judge only adds subjective quality on top.
 
 ## 8. Deliberately Out of Scope (POC — YAGNI)
 
@@ -204,3 +230,27 @@ The safe-to-switch verdict is surfaced in the **UI banner only** — no external
 Wrapper is the primary integration; explicit-submit is the escape hatch for teams that won't
 change their call site. v1 adds: multi-tenant + auth, QStash for durable async shadowing,
 multiple task types, and RLM-driven rubric generation from live traffic.
+
+## 11. Evaluation Methodology & Trust (grounded in research, mostly post-POC)
+
+Distilled from how eval platforms (Braintrust, LangSmith, Arize, Galileo) and coding-agent
+benchmarks (SWE-bench, Terminal-Bench, Aider) actually score agents. **Already folded into
+the POC:** the objective ladder (§7), the pre-grade test restore (§7), the pairwise
+bias-guarded judge with objective dominating it (§4.3), and rate-not-single-run verdicts
+(§6). The rest is deliberately deferred:
+
+- **Judge calibration is the real trust mechanism.** The honest answer to "safe to switch?"
+  is only trustworthy once the judge is checked against human labels. Add a **thumbs
+  up/down + override in the UI**, then track judge-vs-human agreement (industry bar ~75–90%;
+  report precision *and* recall, not raw accuracy). This also handles *criteria drift* —
+  eval criteria co-evolve with grading, so the rubric shouldn't be frozen.
+- **"Agent wrong" vs "grader too strict."** Over-narrow/flaky tests reject correct patches
+  (~35% of hard SWE-bench-Verified failures were bad tests). Later: flag suspected
+  false-negatives instead of silently scoring 0.
+- **Variance:** repeat-run pass@1 with confidence intervals and flaky-grader detection
+  (a test that flips on identical input).
+- **Trajectory eval:** deterministic tool-call sequence checks (subset/superset match) as a
+  second altitude once single-outcome scoring is solid.
+- **Anti-tamper hardening:** network-restrict / strip git remote in shadow Boxes so a
+  candidate can't fetch a known solution.
+- **Closed loop:** promote interesting `TaskRecord`s into a fixed regression set.

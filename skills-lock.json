@@ -12,6 +12,18 @@
       "sourceType": "github",
       "skillPath": "skills/upstash-box-js/SKILL.md",
       "computedHash": "9e8c768ccef447e10621203afffb6a41f53ec67bd4b70fb2d14f7b5a24c4e467"
+    },
+    "upstash-redis-js": {
+      "source": "upstash/skills",
+      "sourceType": "github",
+      "skillPath": "skills/upstash-redis-js/SKILL.md",
+      "computedHash": "b3740ee221b199b157554899c638f035880eb7c0f551c1b78615942293b44c5f"
+    },
+    "upstash-redis-start": {
+      "source": "upstash/skills",
+      "sourceType": "github",
+      "skillPath": "skills/upstash-redis-start/SKILL.md",
+      "computedHash": "bba5c66b93c8af94fe976c68b3d3e208952ef2261611452dc41e6efa285b5299"
     }
   }
 }
