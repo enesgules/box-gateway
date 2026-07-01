@@ -186,8 +186,9 @@ These are the trustworthy floor; the judge only adds subjective quality on top o
 - **RLM auto-generated rubrics from live traffic** — POC uses a fixed per-task-type rubric;
   auto-rubric generation is a v1 stretch.
 - **QStash-backed async + retries** — POC uses an in-process background promise.
-- **Slack notifications** — v1 upgrade; POC surfaces the verdict in the UI banner only.
 - **Explicit-submit / proxy integration modes** — POC ships the wrapper integration only.
+
+The safe-to-switch verdict is surfaced in the **UI banner only** — no external notifications.
 
 ## 9. Testing Strategy
 
@@ -202,4 +203,4 @@ These are the trustworthy floor; the judge only adds subjective quality on top o
 
 Wrapper is the primary integration; explicit-submit is the escape hatch for teams that won't
 change their call site. v1 adds: multi-tenant + auth, QStash for durable async shadowing,
-Slack notify, multiple task types, and RLM-driven rubric generation from live traffic.
+multiple task types, and RLM-driven rubric generation from live traffic.
