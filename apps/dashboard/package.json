@@ -1,0 +1,14 @@
+{
+  "name": "box-gateway-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "next dev", "build": "next build", "start": "next start" },
+  "dependencies": {
+    "@upstash/box-gateway": "*",
+    "@upstash/redis": "^1.34.0",
+    "next": "^15.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": { "typescript": "^5.5.0", "@types/react": "^19.0.0", "@types/node": "^20.0.0" }
+}
