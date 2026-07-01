@@ -31,7 +31,7 @@ export function createFromSnapshotFactory(snapshotId: string): ShadowBoxFactory 
         model: candidate.model,
         apiKey: apiKeyForHarness(candidate.harness),
       },
-    } as any);
+    });
     return box as unknown as ShadowBox;
   };
 }

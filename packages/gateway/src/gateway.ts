@@ -53,16 +53,22 @@ export class Gateway {
     const routing = await this.deps.store.getRouting();
     const candidates = routing?.candidates ?? [];
 
-    const results = await Promise.all(
-      candidates.map(async (candidate): Promise<CandidateResult> => {
-        const outcome = await runShadow({
-          prompt, candidate, boxFactory: this.deps.boxFactory,
-          objectiveOpts: this.deps.objectiveOpts, now: this.now,
-        });
-        const evalResult = await evaluate({ prompt, current, candidate: outcome, judge: this.deps.judge });
-        return { outcome, eval: evalResult };
+    const settled = await Promise.all(
+      candidates.map(async (candidate): Promise<CandidateResult | undefined> => {
+        try {
+          const outcome = await runShadow({
+            prompt, candidate, boxFactory: this.deps.boxFactory,
+            objectiveOpts: this.deps.objectiveOpts, now: this.now,
+          });
+          const evalResult = await evaluate({ prompt, current, candidate: outcome, judge: this.deps.judge });
+          return { outcome, eval: evalResult };
+        } catch (e) {
+          this.deps.onError?.(e);
+          return undefined;
+        }
       }),
     );
+    const results = settled.filter((r): r is CandidateResult => r !== undefined);
 
     const record: TaskRecord = { id: this.genId(), prompt, ts: this.now(), current, candidates: results };
     await this.deps.store.saveRecord(record);

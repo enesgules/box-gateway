@@ -81,4 +81,31 @@ describe("Gateway", () => {
     const record = await gw.shadow("p", current);
     expect(record.candidates.map((c) => c.outcome.config.harness).sort()).toEqual(["codex", "opencode"]);
   });
+
+  test("shadow survives a single candidate failure without dropping the record", async () => {
+    const CAND2: AgentConfig = { harness: "opencode", model: "z/opencode" };
+    const store = new Store(new FakeRedis());
+    await store.setRouting({ active: CURRENT, candidates: [CAND, CAND2] });
+    const onError = vi.fn();
+    const gw = new Gateway({
+      currentBox: fakeBox("CUR"), store, judge: judgePrefersCandidate,
+      boxFactory: async (c) => {
+        if (c.harness === "opencode") throw new Error("box boom");
+        return fakeBox(`CAND:${c.harness}`);
+      },
+      now: () => 0, genId: () => "task-1", onError,
+    });
+    const current: RunOutcome = {
+      config: CURRENT, result: "CUR", costUsd: 1, latencyMs: 0,
+      objective: { rung: "no-regression", patchApplies: true, built: true, regressionOk: true },
+    };
+    const record = await gw.shadow("p", current);
+    expect(record.candidates).toHaveLength(1);
+    expect(record.candidates[0].outcome.config.harness).toBe("codex");
+
+    const persisted = await store.listRecords();
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].candidates).toHaveLength(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });
